@@ -1,0 +1,197 @@
+#!/bin/bash
+
+# ==========================================
+# Netzwerk-Diagnose-Tool mit State Machine
+# ==========================================
+
+# Standardwerte
+INTERFACE=""
+SERVER=""
+REPORT="netzwerk_report.txt"
+STATE="START"
+
+# Ergebnis-Variablen
+ERG_INTERFACE="Nicht geprüft"
+ERG_GATEWAY="Nicht geprüft"
+ERG_SERVER="Nicht geprüft"
+ERG_DNS="Nicht geprüft"
+ERG_INTERNET="Nicht geprüft"
+FEHLER_TEXT="Kein Fehler"
+
+# ==========================================
+# Funktionen
+# ==========================================
+
+report_erstellen() {
+    echo "==========================================" > "$REPORT"
+    echo "Netzwerk-Diagnose-Report" >> "$REPORT"
+    echo "Datum: $(date)" >> "$REPORT"
+    echo "==========================================" >> "$REPORT"
+    echo "" >> "$REPORT"
+
+    echo "Interface: $INTERFACE" >> "$REPORT"
+    echo "Server: $SERVER" >> "$REPORT"
+    echo "" >> "$REPORT"
+
+    echo "1. Netzwerkinterface: $ERG_INTERFACE" >> "$REPORT"
+    echo "2. Gateway: $ERG_GATEWAY" >> "$REPORT"
+    echo "3. Server: $ERG_SERVER" >> "$REPORT"
+    echo "4. DNS: $ERG_DNS" >> "$REPORT"
+    echo "5. Internet: $ERG_INTERNET" >> "$REPORT"
+    echo "" >> "$REPORT"
+
+    echo "Fehlerstatus: $FEHLER_TEXT" >> "$REPORT"
+    echo "==========================================" >> "$REPORT"
+
+    echo ""
+    echo "Report wurde erstellt: $REPORT"
+}
+
+# ==========================================
+# State Machine
+# ==========================================
+
+while true
+do
+    case "$STATE" in
+
+        START)
+            echo "Starte Netzwerk-Diagnose-Tool..."
+            STATE="EINGABE_ABFRAGEN"
+            ;;
+
+        EINGABE_ABFRAGEN)
+            echo ""
+            read -p "Gib das Netzwerkinterface ein, z.B. eth0, ens33 oder wlan0: " INTERFACE
+            read -p "Gib einen Server ein, z.B. 8.8.8.8 oder google.com: " SERVER
+
+            STATE="EINGABE_PRUEFEN"
+            ;;
+
+        EINGABE_PRUEFEN)
+            echo ""
+            echo "Prüfe Eingabe..."
+
+            if [ -z "$INTERFACE" ] || [ -z "$SERVER" ]; then
+                FEHLER_TEXT="Interface oder Server wurde nicht eingegeben."
+                STATE="FEHLER"
+            else
+                echo "Eingabe ist gültig."
+                STATE="NETZWERKINTERFACE_PRUEFEN"
+            fi
+            ;;
+
+        NETZWERKINTERFACE_PRUEFEN)
+            echo ""
+            echo "Prüfe Netzwerkinterface..."
+
+            if ip link show "$INTERFACE" > /dev/null 2>&1; then
+                if ip link show "$INTERFACE" | grep -q "state UP"; then
+                    ERG_INTERFACE="OK - Interface ist aktiv"
+                    echo "Interface ist aktiv."
+                    STATE="GATEWAY_PRUEFEN"
+                else
+                    ERG_INTERFACE="Fehler - Interface existiert, ist aber nicht aktiv"
+                    FEHLER_TEXT="Das Interface ist nicht aktiv."
+                    STATE="FEHLER"
+                fi
+            else
+                ERG_INTERFACE="Fehler - Interface existiert nicht"
+                FEHLER_TEXT="Das Interface wurde nicht gefunden."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        GATEWAY_PRUEFEN)
+            echo ""
+            echo "Prüfe Gateway..."
+
+            GATEWAY=$(ip route | grep default | awk '{print $3}' | head -n 1)
+
+            if [ -z "$GATEWAY" ]; then
+                ERG_GATEWAY="Fehler - Kein Gateway gefunden"
+                FEHLER_TEXT="Es wurde kein Gateway gefunden."
+                STATE="FEHLER"
+            else
+                if ping -c 2 "$GATEWAY" > /dev/null 2>&1; then
+                    ERG_GATEWAY="OK - Gateway $GATEWAY ist erreichbar"
+                    echo "Gateway ist erreichbar: $GATEWAY"
+                    STATE="SERVER_PRUEFEN"
+                else
+                    ERG_GATEWAY="Fehler - Gateway $GATEWAY nicht erreichbar"
+                    FEHLER_TEXT="Das Gateway ist nicht erreichbar."
+                    STATE="FEHLER"
+                fi
+            fi
+            ;;
+
+        SERVER_PRUEFEN)
+            echo ""
+            echo "Prüfe bestimmten Server..."
+
+            if ping -c 2 "$SERVER" > /dev/null 2>&1; then
+                ERG_SERVER="OK - Server $SERVER ist erreichbar"
+                echo "Server ist erreichbar."
+                STATE="DNS_PRUEFEN"
+            else
+                ERG_SERVER="Fehler - Server $SERVER nicht erreichbar"
+                FEHLER_TEXT="Der angegebene Server ist nicht erreichbar."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        DNS_PRUEFEN)
+            echo ""
+            echo "Prüfe DNS..."
+
+            if nslookup google.com > /dev/null 2>&1; then
+                ERG_DNS="OK - DNS funktioniert"
+                echo "DNS funktioniert."
+                STATE="INTERNET_PRUEFEN"
+            else
+                ERG_DNS="Fehler - DNS funktioniert nicht"
+                FEHLER_TEXT="DNS-Auflösung funktioniert nicht."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        INTERNET_PRUEFEN)
+            echo ""
+            echo "Prüfe Internetverbindung..."
+
+            if ping -c 2 8.8.8.8 > /dev/null 2>&1; then
+                ERG_INTERNET="OK - Internetverbindung funktioniert"
+                echo "Internetverbindung funktioniert."
+                STATE="REPORT_ERSTELLEN"
+            else
+                ERG_INTERNET="Fehler - Keine Internetverbindung"
+                FEHLER_TEXT="Internetverbindung funktioniert nicht."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        FEHLER)
+            echo ""
+            echo "Fehler erkannt: $FEHLER_TEXT"
+            STATE="REPORT_ERSTELLEN"
+            ;;
+
+        REPORT_ERSTELLEN)
+            echo ""
+            echo "Erstelle Report..."
+            report_erstellen
+            STATE="ENDE"
+            ;;
+
+        ENDE)
+            echo ""
+            echo "Diagnose beendet."
+            break
+            ;;
+
+        *)
+            echo "Unbekannter Zustand: $STATE"
+            break
+            ;;
+    esac
+done
