@@ -1,0 +1,324 @@
+#!/bin/bash
+
+# ==========================================
+# Netzwerk-Diagnose-Tool mit State Machine
+# ==========================================
+
+# Standardwerte
+INTERFACE=""
+SERVER=""
+REPORT="netzwerk_report_$(date +%Y-%m-%d_%H-%M-%S).txt"
+STATE="START"
+REPORT_ANTWORT=""
+REPORT_NAME=""
+
+# Ping-Ergebnis-Variablen
+PING_AVG="Nicht gemessen"
+PING_LOSS="Nicht gemessen"
+
+# Ergebnis-Variablen
+ERG_INTERFACE="Nicht geprueft"
+ERG_IP="Nicht geprueft"
+ERG_GATEWAY="Nicht geprueft"
+ERG_SERVER="Nicht geprueft"
+ERG_DNS="Nicht geprueft"
+ERG_INTERNET="Nicht geprueft"
+
+LAT_GATEWAY="Nicht gemessen"
+LAT_SERVER="Nicht gemessen"
+LAT_INTERNET="Nicht gemessen"
+
+FEHLER_TEXT="Kein Fehler"
+
+# ==========================================
+# Funktionen
+# ==========================================
+
+interfaces_anzeigen() {
+    echo ""
+    echo "Verfuegbare Netzwerkinterfaces:"
+    echo "------------------------------------------"
+
+    ip -o link show | awk -F': ' '{print "- " $2}'
+
+    echo "------------------------------------------"
+}
+
+ip_adresse_ermitteln() {
+    IP_ADRESSE=$(ip -4 addr show "$INTERFACE" | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n 1)
+
+    if [ -z "$IP_ADRESSE" ]; then
+        ERG_IP="Fehler - Keine IPv4-Adresse gefunden"
+    else
+        ERG_IP="OK - IP-Adresse: $IP_ADRESSE"
+    fi
+}
+
+ping_mit_latenz() {
+    ZIEL="$1"
+
+    PING_OUTPUT=$(ping -c 4 -W 2 "$ZIEL" 2>/dev/null)
+    PING_STATUS=$?
+
+    if [ $PING_STATUS -eq 0 ]; then
+        # Paketverlust auslesen
+        PING_LOSS=$(echo "$PING_OUTPUT" | grep -o '[0-9.]*% packet loss' | awk '{print $1}')
+
+        # Durchschnittliche Latenz korrekt auslesen
+        # Beispiel:
+        # rtt min/avg/max/mdev = 12.345/23.456/34.567/1.234 ms
+        PING_AVG=$(echo "$PING_OUTPUT" | grep -E "rtt|round-trip" | awk -F'= ' '{print $2}' | awk -F'/' '{print $2}')
+
+        if [ -z "$PING_AVG" ]; then
+            PING_AVG="Unbekannt"
+        else
+            PING_AVG="${PING_AVG} ms"
+        fi
+
+        if [ -z "$PING_LOSS" ]; then
+            PING_LOSS="Unbekannt"
+        fi
+
+        return 0
+    else
+        PING_AVG="Nicht erreichbar"
+        PING_LOSS="100%"
+        return 1
+    fi
+}
+
+report_erstellen() {
+    echo "==========================================" > "$REPORT"
+    echo "Netzwerk-Diagnose-Report" >> "$REPORT"
+    echo "Datum: $(date)" >> "$REPORT"
+    echo "==========================================" >> "$REPORT"
+    echo "" >> "$REPORT"
+
+    echo "Interface: $INTERFACE" >> "$REPORT"
+    echo "Server: $SERVER" >> "$REPORT"
+    echo "" >> "$REPORT"
+
+    echo "1. Netzwerkinterface: $ERG_INTERFACE" >> "$REPORT"
+    echo "2. IP-Adresse: $ERG_IP" >> "$REPORT"
+    echo "3. Gateway: $ERG_GATEWAY" >> "$REPORT"
+    echo "   Latenz Gateway: $LAT_GATEWAY" >> "$REPORT"
+    echo "4. Server: $ERG_SERVER" >> "$REPORT"
+    echo "   Latenz Server: $LAT_SERVER" >> "$REPORT"
+    echo "5. DNS: $ERG_DNS" >> "$REPORT"
+    echo "6. Internet: $ERG_INTERNET" >> "$REPORT"
+    echo "   Latenz Internet: $LAT_INTERNET" >> "$REPORT"
+    echo "" >> "$REPORT"
+
+    echo "Fehlerstatus: $FEHLER_TEXT" >> "$REPORT"
+    echo "==========================================" >> "$REPORT"
+
+    echo ""
+    echo "Report wurde erstellt: $REPORT"
+}
+
+# ==========================================
+# State Machine
+# ==========================================
+
+while true
+do
+    case "$STATE" in
+
+        START)
+            echo "Starte Netzwerk-Diagnose-Tool..."
+            STATE="INTERFACES_ANZEIGEN"
+            ;;
+
+        INTERFACES_ANZEIGEN)
+            interfaces_anzeigen
+            STATE="EINGABE_ABFRAGEN"
+            ;;
+
+        EINGABE_ABFRAGEN)
+            echo ""
+            read -p "Gib das Netzwerkinterface ein, z.B. eth0, ens33 oder wlan0: " INTERFACE
+            read -p "Gib einen Server ein, z.B. 8.8.8.8 oder google.com: " SERVER
+
+            STATE="EINGABE_PRUEFEN"
+            ;;
+
+        EINGABE_PRUEFEN)
+            echo ""
+            echo "Pruefe Eingabe..."
+
+            if [ -z "$INTERFACE" ] || [ -z "$SERVER" ]; then
+                FEHLER_TEXT="Interface oder Server wurde nicht eingegeben."
+                STATE="FEHLER"
+            else
+                echo "Eingabe ist gueltig."
+                STATE="NETZWERKINTERFACE_PRUEFEN"
+            fi
+            ;;
+
+        NETZWERKINTERFACE_PRUEFEN)
+            echo ""
+            echo "Pruefe Netzwerkinterface..."
+
+            if ip link show "$INTERFACE" > /dev/null 2>&1; then
+                if ip link show "$INTERFACE" | grep -q "state UP"; then
+                    ERG_INTERFACE="OK - Interface ist aktiv"
+                    echo "Interface ist aktiv."
+
+                    ip_adresse_ermitteln
+                    echo "$ERG_IP"
+
+                    STATE="GATEWAY_PRUEFEN"
+                else
+                    ERG_INTERFACE="Fehler - Interface existiert, ist aber nicht aktiv"
+                    FEHLER_TEXT="Das Interface ist nicht aktiv."
+                    STATE="FEHLER"
+                fi
+            else
+                ERG_INTERFACE="Fehler - Interface existiert nicht"
+                FEHLER_TEXT="Das Interface wurde nicht gefunden."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        GATEWAY_PRUEFEN)
+            echo ""
+            echo "Pruefe Gateway..."
+
+            GATEWAY=$(ip route | grep default | awk '{print $3}' | head -n 1)
+
+            if [ -z "$GATEWAY" ]; then
+                ERG_GATEWAY="Fehler - Kein Gateway gefunden"
+                FEHLER_TEXT="Es wurde kein Gateway gefunden."
+                STATE="FEHLER"
+            else
+                if ping_mit_latenz "$GATEWAY"; then
+                    LAT_GATEWAY="$PING_AVG"
+                    ERG_GATEWAY="OK - Gateway $GATEWAY ist erreichbar, Paketverlust: $PING_LOSS"
+                    echo "Gateway ist erreichbar: $GATEWAY"
+                    echo "Durchschnittliche Latenz: $LAT_GATEWAY"
+                    echo "Paketverlust: $PING_LOSS"
+                    STATE="SERVER_PRUEFEN"
+                else
+                    LAT_GATEWAY="$PING_AVG"
+                    ERG_GATEWAY="Fehler - Gateway $GATEWAY nicht erreichbar"
+                    FEHLER_TEXT="Das Gateway ist nicht erreichbar."
+                    STATE="FEHLER"
+                fi
+            fi
+            ;;
+
+        SERVER_PRUEFEN)
+            echo ""
+            echo "Pruefe bestimmten Server..."
+
+            if ping_mit_latenz "$SERVER"; then
+                LAT_SERVER="$PING_AVG"
+                ERG_SERVER="OK - Server $SERVER ist erreichbar, Paketverlust: $PING_LOSS"
+                echo "Server ist erreichbar."
+                echo "Durchschnittliche Latenz: $LAT_SERVER"
+                echo "Paketverlust: $PING_LOSS"
+                STATE="DNS_PRUEFEN"
+            else
+                LAT_SERVER="$PING_AVG"
+                ERG_SERVER="Fehler - Server $SERVER nicht erreichbar"
+                FEHLER_TEXT="Der angegebene Server ist nicht erreichbar."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        DNS_PRUEFEN)
+            echo ""
+            echo "Pruefe DNS..."
+
+            if nslookup google.com > /dev/null 2>&1; then
+                ERG_DNS="OK - DNS funktioniert"
+                echo "DNS funktioniert."
+                STATE="INTERNET_PRUEFEN"
+            else
+                ERG_DNS="Fehler - DNS funktioniert nicht"
+                FEHLER_TEXT="DNS-Aufloesung funktioniert nicht."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        INTERNET_PRUEFEN)
+            echo ""
+            echo "Pruefe Internetverbindung..."
+
+            if ping_mit_latenz "8.8.8.8"; then
+                LAT_INTERNET="$PING_AVG"
+                ERG_INTERNET="OK - Internetverbindung funktioniert, Paketverlust: $PING_LOSS"
+                echo "Internetverbindung funktioniert."
+                echo "Durchschnittliche Latenz: $LAT_INTERNET"
+                echo "Paketverlust: $PING_LOSS"
+                STATE="REPORT_ABFRAGEN"
+            else
+                LAT_INTERNET="$PING_AVG"
+                ERG_INTERNET="Fehler - Keine Internetverbindung"
+                FEHLER_TEXT="Internetverbindung funktioniert nicht."
+                STATE="FEHLER"
+            fi
+            ;;
+
+        FEHLER)
+            echo ""
+            echo "Fehler erkannt: $FEHLER_TEXT"
+            STATE="REPORT_ABFRAGEN"
+            ;;
+
+        REPORT_ABFRAGEN)
+            echo ""
+            read -p "Moechtest du einen Report erstellen? (j/n): " REPORT_ANTWORT
+
+            case "$REPORT_ANTWORT" in
+                j|J|ja|Ja|JA)
+                    STATE="REPORT_NAME_ABFRAGEN"
+                    ;;
+                n|N|nein|Nein|NEIN)
+                    echo "Es wird kein Report erstellt."
+                    STATE="ENDE"
+                    ;;
+                *)
+                    echo "Ungueltige Eingabe. Bitte j oder n eingeben."
+                    STATE="REPORT_ABFRAGEN"
+                    ;;
+            esac
+            ;;
+
+        REPORT_NAME_ABFRAGEN)
+            echo ""
+            echo "Standard-Reportname: $REPORT"
+            read -p "Wie soll der Report heissen? Ohne Eingabe wird der Standardname verwendet: " REPORT_NAME
+
+            if [ -z "$REPORT_NAME" ]; then
+                echo "Standardname wird verwendet: $REPORT"
+            else
+                REPORT="$REPORT_NAME"
+
+                if [[ "$REPORT" != *.txt ]]; then
+                    REPORT="${REPORT}.txt"
+                fi
+            fi
+
+            STATE="REPORT_ERSTELLEN"
+            ;;
+
+        REPORT_ERSTELLEN)
+            echo ""
+            echo "Erstelle Report..."
+            report_erstellen
+            STATE="ENDE"
+            ;;
+
+        ENDE)
+            echo ""
+            echo "Diagnose beendet."
+            break
+            ;;
+
+        *)
+            echo "Unbekannter Zustand: $STATE"
+            break
+            ;;
+    esac
+done
